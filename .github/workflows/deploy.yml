@@ -1,28 +1,79 @@
-name: Register to Restate
+name: Register Vercel Deployment in Restate Cloud (OIDC)
 
 on:
-  repository_dispatch:
-    types:
-      - 'vercel.deployment.promoted'
+  deployment_status:
+  workflow_dispatch:
+    inputs:
+      deployment_url:
+        description: Optional Vercel deployment URL (defaults to latest successful Production deployment)
+        required: false
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+  deployments: read
+
 jobs:
-  deploy-to-restate:
-    if: github.event_name == 'repository_dispatch'
+  register-to-restate:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'deployment_status' &&
+       github.event.deployment_status.state == 'success' &&
+       github.event.deployment.environment == 'Production')
     runs-on: ubuntu-latest
     steps:
-      - name: Register Restate deployment
-        env:
-          # Admin URL of your Cloud environment. You can find it in Developers > Admin URL: https://cloud.restate.dev/to/developers/integration#admin
-          RESTATE_ADMIN_URL: ${{ secrets.RESTATE_ADMIN_URL }}
-          # Auth token with Admin Role. To get one, go to Developers > API Keys > Create API Key: https://cloud.restate.dev?createApiKey=true&createApiKeyDescription=deployment-key&createApiKeyRole=rst:role::AdminAccess
-          RESTATE_AUTH_TOKEN: ${{ secrets.RESTATE_AUTH_TOKEN }}
+      - uses: actions/checkout@v4
 
-        # In order for Restate Cloud to reach your Vercel deployment, you need to either:
-        # * Disable Vercel Authentication in Project > Settings > Deployment Protection > Vercel Authentication
-        # * Create a Vercel Protection Bypass Token in Project > Settings > Deployment Protection > Protection Bypass for Automation,
-        #   and add it to this repo as secret VERCEL_PROTECTION_BYPASS_TOKEN.
-        #   For more info: https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation
+      - name: Resolve Vercel deployment URL
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_URL: ${{ github.event.deployment_status.environment_url }}
+          INPUT_URL: ${{ inputs.deployment_url }}
         run: |
-          npx -y @restatedev/restate deployment register -y \
-            --use-http1.1 \
-            ${{ secrets.VERCEL_PROTECTION_BYPASS_TOKEN && format('--extra-header x-vercel-protection-bypass={0}', secrets.VERCEL_PROTECTION_BYPASS_TOKEN) }} \
-            ${{ github.event.client_payload.url }}/restate
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "deployment_status" && -n "$EVENT_URL" ]]; then
+            url="$EVENT_URL"
+          elif [[ -n "$INPUT_URL" ]]; then
+            url="$INPUT_URL"
+          else
+            dep_id=$(gh api "repos/${GITHUB_REPOSITORY}/deployments?environment=Production&per_page=1" --jq '.[0].id')
+            url=$(gh api "repos/${GITHUB_REPOSITORY}/deployments/${dep_id}/statuses" --jq '[.[] | select(.state=="success")][0].environment_url')
+          fi
+          if [[ -z "${url:-}" || "$url" == "null" ]]; then
+            echo "::error::Could not determine Vercel deployment URL."
+            exit 1
+          fi
+          echo "url=${url%/}" >> "$GITHUB_OUTPUT"
+          echo "Target Vercel deployment URL: ${url%/}/restate"
+
+      - name: Exchange GitHub OIDC token for Restate SAT
+        uses: ./actions/restate-auth
+        with:
+          environment-id: ${{ vars.RESTATE_ENV_ID }}
+          sts-endpoint: ${{ vars.RESTATE_STS_ENDPOINT }}
+          scope: environment:read environment:deploy
+          duration: "600"
+
+      - name: Inspect minted SAT claims (non-secret)
+        run: |
+          set -euo pipefail
+          payload=$(printf '%s' "${RESTATE_AUTH_TOKEN}" | cut -d. -f2 | tr '_-' '/+')
+          pad=$(( (4 - ${#payload} % 4) % 4 ))
+          printf '%s%*s' "$payload" "$pad" '' | tr ' ' '=' | base64 -d | jq '{iss, aud, sub, scope, iat, exp, restate}'
+
+      - name: Register Vercel service in Restate Cloud
+        run: |
+          set -euo pipefail
+          env_host="${RESTATE_ENV_ID#env_}.env.dev.restate.cloud"
+          export RESTATE_ADMIN_URL="https://${env_host}:9070"
+          npx -y @restatedev/restate deployment register -y --use-http1.1 "${{ steps.resolve.outputs.url }}/restate"
+
+      - name: Verify deployment is registered
+        run: |
+          set -euo pipefail
+          env_host="${RESTATE_ENV_ID#env_}.env.dev.restate.cloud"
+          curl -fsS -H "Authorization: Bearer ${RESTATE_AUTH_TOKEN}" \
+            "https://${env_host}:9070/deployments" | jq .

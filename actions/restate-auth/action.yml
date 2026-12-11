@@ -1,0 +1,142 @@
+name: Authenticate with Restate Cloud via OIDC
+description: Exchange a GitHub Actions OIDC ID token for a short-lived Restate Cloud Scoped Access Token (SAT).
+inputs:
+  environment-id:
+    description: Target Restate Cloud environment ID (env_...)
+    required: true
+  scope:
+    description: Space-separated scopes to request (defaults to the OIDC grant's allowed scopes if empty)
+    required: false
+    default: ""
+  duration:
+    description: Requested token lifetime in seconds (capped by the grant's maxDurationSeconds)
+    required: false
+    default: "900"
+  sts-endpoint:
+    description: Restate STS token exchange endpoint URL (also used as the pinned OIDC aud claim)
+    required: false
+    default: "https://sts-dev.restate.cloud/oauth/token"
+  export-environment:
+    description: Export RESTATE_AUTH_TOKEN and RESTATE_ENV_ID to GITHUB_ENV
+    required: false
+    default: "true"
+outputs:
+  access-token:
+    description: Minted Scoped Access Token (masked in workflow logs)
+    value: ${{ steps.exchange.outputs.access_token }}
+  expires-in:
+    description: Token lifetime in seconds
+    value: ${{ steps.exchange.outputs.expires_in }}
+  scope:
+    description: Granted space-separated scopes
+    value: ${{ steps.exchange.outputs.scope }}
+runs:
+  using: composite
+  steps:
+    - id: exchange
+      shell: bash
+      env:
+        INPUT_ENVIRONMENT_ID: ${{ inputs.environment-id }}
+        INPUT_SCOPE: ${{ inputs.scope }}
+        INPUT_DURATION: ${{ inputs.duration }}
+        INPUT_STS_ENDPOINT: ${{ inputs.sts-endpoint }}
+        INPUT_EXPORT_ENVIRONMENT: ${{ inputs.export-environment }}
+      run: |
+        set -euo pipefail
+
+        if [[ ! "$INPUT_ENVIRONMENT_ID" =~ ^env_[A-Za-z0-9]+$ ]]; then
+          echo "::error::Invalid environment-id format; expected env_<alphanumeric>."
+          exit 2
+        fi
+        if [[ ! "$INPUT_DURATION" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::duration must be a positive integer number of seconds."
+          exit 2
+        fi
+        if [[ ! "$INPUT_STS_ENDPOINT" =~ ^https://[^[:space:]]+$ ]]; then
+          echo "::error::sts-endpoint must be an HTTPS URL."
+          exit 2
+        fi
+        if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+          echo "::error::GitHub Actions OIDC env vars missing. Add 'permissions: { id-token: write }' to your job."
+          exit 1
+        fi
+
+        sep='?'
+        if [[ "$ACTIONS_ID_TOKEN_REQUEST_URL" == *"?"* ]]; then
+          sep='&'
+        fi
+        encoded_aud=$(jq -rn --arg v "$INPUT_STS_ENDPOINT" '$v | @uri')
+        oidc_url="${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${encoded_aud}"
+
+        oidc_cfg_file=$(mktemp)
+        oidc_http_file=$(mktemp)
+        form_file=$(mktemp)
+        sts_http_file=$(mktemp)
+        chmod 600 "$oidc_cfg_file" "$oidc_http_file" "$form_file" "$sts_http_file"
+        trap 'rm -f "$oidc_cfg_file" "$oidc_http_file" "$form_file" "$sts_http_file"' EXIT
+
+        # Write bearer header via shell builtin so neither token enters process argv.
+        printf 'header = "Authorization: Bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$oidc_cfg_file"
+        oidc_status=$(curl -sS -o "$oidc_http_file" -w '%{http_code}' \
+          --config "$oidc_cfg_file" \
+          "$oidc_url")
+        if [[ ! "$oidc_status" =~ ^2[0-9]{2}$ ]]; then
+          echo "::error::GitHub Actions OIDC endpoint returned HTTP ${oidc_status}."
+          exit 1
+        fi
+
+        oidc_token=$(jq -r '.value // empty' "$oidc_http_file")
+        if [[ -z "$oidc_token" ]]; then
+          echo "::error::GitHub Actions OIDC response did not contain a token."
+          exit 1
+        fi
+        echo "::add-mask::${oidc_token}"
+        unset oidc_token
+
+        {
+          printf 'grant_type=%s' "$(jq -rn --arg v 'urn:ietf:params:oauth:grant-type:token-exchange' '$v | @uri')"
+          printf '&subject_token_type=%s' "$(jq -rn --arg v 'urn:ietf:params:oauth:token-type:id_token' '$v | @uri')"
+          printf '&subject_token='
+          jq -j '.value // empty' "$oidc_http_file" | jq -sRj @uri
+          printf '&audience=%s' "$(jq -rn --arg v 'urn:restate:environment-api' '$v | @uri')"
+          printf '&resource=%s' "$(jq -rn --arg v "$INPUT_ENVIRONMENT_ID" '$v | @uri')"
+          printf '&requested_duration=%s' "$(jq -rn --arg v "$INPUT_DURATION" '$v | @uri')"
+          if [[ -n "${INPUT_SCOPE// }" ]]; then
+            printf '&scope=%s' "$(jq -rn --arg v "$INPUT_SCOPE" '$v | @uri')"
+          fi
+        } > "$form_file"
+
+        sts_status=$(curl -sS -o "$sts_http_file" -w '%{http_code}' \
+          -X POST \
+          -H "Content-Type: application/x-www-form-urlencoded" \
+          --data-binary @"$form_file" \
+          "$INPUT_STS_ENDPOINT")
+        if [[ ! "$sts_status" =~ ^2[0-9]{2}$ ]]; then
+          err_code=$(jq -r '.error // .message // "request_failed"' "$sts_http_file" 2>/dev/null || echo "request_failed")
+          err_desc=$(jq -r '.error_description // "no description"' "$sts_http_file" 2>/dev/null || echo "no description")
+          echo "::error::Restate STS rejected the token exchange (${err_code}, HTTP ${sts_status}): ${err_desc}"
+          exit 1
+        fi
+
+        access_token=$(jq -r '.access_token // empty' "$sts_http_file")
+        expires_in=$(jq -r '.expires_in // empty' "$sts_http_file")
+        granted_scope=$(jq -r '.scope // empty' "$sts_http_file")
+        if [[ -z "$access_token" || -z "$expires_in" || -z "$granted_scope" ]]; then
+          echo "::error::Restate STS response was missing access_token, expires_in, or scope."
+          exit 1
+        fi
+        echo "::add-mask::${access_token}"
+
+        delim="EOF_$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        {
+          printf 'access_token<<%s\n%s\n%s\n' "$delim" "$access_token" "$delim"
+          printf 'expires_in=%s\n' "$expires_in"
+          printf 'scope=%s\n' "$granted_scope"
+        } >> "$GITHUB_OUTPUT"
+
+        if [[ "$INPUT_EXPORT_ENVIRONMENT" == "true" ]]; then
+          {
+            printf 'RESTATE_AUTH_TOKEN<<%s\n%s\n%s\n' "$delim" "$access_token" "$delim"
+            printf 'RESTATE_ENV_ID=%s\n' "$INPUT_ENVIRONMENT_ID"
+          } >> "$GITHUB_ENV"
+        fi
