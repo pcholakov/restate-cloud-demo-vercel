@@ -65,11 +65,17 @@ jobs:
           printf '%s%*s' "$payload" "$pad" '' | tr ' ' '=' | base64 -d | jq '{iss, aud, sub, scope, iat, exp, restate}'
 
       - name: Register Vercel service in Restate Cloud
+        env:
+          DEPLOY_URL: ${{ steps.resolve.outputs.url }}
         run: |
           set -euo pipefail
           env_host="${RESTATE_ENV_ID#env_}.env.dev.restate.cloud"
-          export RESTATE_ADMIN_URL="https://${env_host}:9070"
-          npx -y @restatedev/restate deployment register -y --use-http1.1 "${{ steps.resolve.outputs.url }}/restate"
+          payload=$(jq -n --arg uri "${DEPLOY_URL}/restate" '{uri: $uri, use_http_11: true, force: true}')
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${RESTATE_AUTH_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            "https://${env_host}:9070/deployments" | jq .
 
       - name: Verify deployment is registered
         run: |
